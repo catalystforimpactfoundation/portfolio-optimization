@@ -1,29 +1,50 @@
-"""Download adjusted prices. Raw files are not committed; run this script instead."""
-import os
-
+import numpy as np
 import pandas as pd
-import yfinance as yf
+import pytest
 
-# Replace with your own universe (15-30 liquid names). Nifty 50 examples:
-TICKERS = [
-    "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS",
-    "HINDUNILVR.NS", "ITC.NS", "SBIN.NS", "BHARTIARTL.NS", "KOTAKBANK.NS",
-    "LT.NS", "AXISBANK.NS", "ASIANPAINT.NS", "MARUTI.NS", "SUNPHARMA.NS",
-    "NESTLEIND.NS", "TITAN.NS", "ULTRACEMCO.NS", "WIPRO.NS", "GOLDBEES.NS",
-]
+from src.data import clean_prices
 
 
-def download_prices(tickers=TICKERS, start="2012-01-01", end=None, path="data/prices.csv"):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    px = yf.download(tickers, start=start, end=end, auto_adjust=True, progress=False)["Close"]
-    px = px.dropna(axis=1, thresh=int(0.95 * len(px))).ffill().dropna()
-    px.to_csv(path)
-    return px
+def _prices(n=30):
+    idx = pd.bdate_range("2019-12-02", periods=n)
+    rng = np.random.default_rng(0)
+    base = 100 * np.exp(np.cumsum(rng.normal(0, 0.005, n)))
+    return pd.DataFrame({"OK": base, "GOLD": base * 1.5}, index=idx)
 
 
-def load_prices(path="data/prices.csv"):
-    return pd.read_csv(path, index_col=0, parse_dates=True)
+def test_clean_series_is_unchanged():
+    px = _prices()
+    pd.testing.assert_frame_equal(clean_prices(px), px)
 
 
-if __name__ == "__main__":
-    print(download_prices().shape)
+def test_temporary_100x_glitch_is_removed():
+    """Mirrors GOLDBEES.NS: price printed 100x too low for a few days, then restored."""
+    px = _prices()
+    good = px["GOLD"].copy()
+    px.iloc[10:13, px.columns.get_loc("GOLD")] /= 100
+    out = clean_prices(px)
+    assert out["GOLD"].pct_change().abs().max() < 0.05
+    assert out["GOLD"].iloc[10] == pytest.approx(good.iloc[9])  # last good price carried
+    assert out["GOLD"].iloc[13] == pytest.approx(good.iloc[13])  # real price restored
+    pd.testing.assert_series_equal(out["OK"], px["OK"])  # other columns untouched
+
+
+def test_permanent_jump_raises_instead_of_hiding():
+    px = _prices()
+    px.iloc[15:, px.columns.get_loc("GOLD")] /= 100  # unadjusted split, never reverses
+    with pytest.raises(ValueError, match="unpaired"):
+        clean_prices(px)
+
+
+def test_jumps_that_do_not_cancel_raise():
+    px = _prices()
+    px.iloc[10:13, px.columns.get_loc("GOLD")] /= 100
+    px.iloc[13:, px.columns.get_loc("GOLD")] *= 3  # comes back at the wrong level
+    with pytest.raises(ValueError, match="do not cancel"):
+        clean_prices(px)
+
+
+def test_large_but_real_move_is_kept():
+    px = _prices()
+    px.iloc[10:, px.columns.get_loc("OK")] *= 0.72  # a -28% day, like March 2020
+    pd.testing.assert_frame_equal(clean_prices(px), px)
